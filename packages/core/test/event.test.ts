@@ -417,6 +417,42 @@ describe("EventV2", () => {
     }),
   )
 
+  it.effect("assigns unique seq to concurrent publishes for the same aggregate", () =>
+    Effect.gen(function* () {
+      const events = yield* EventV2.Service
+      const { db } = yield* Database.Service
+      const aggregateID = EventV2.ID.create()
+
+      // Fire 10 concurrent publishes to the same aggregate. With the previous
+      // read-then-upsert pattern, two writers could race on `latest + 1` and
+      // one would fail the UNIQUE constraint on event_aggregate_seq_idx.
+      yield* Effect.all(
+        Array.from({ length: 10 }, (_, i) =>
+          events.publish(SyncMessage, { id: aggregateID, text: `concurrent-${i}` }),
+        ),
+        { concurrency: 10, discard: true },
+      )
+
+      const eventRows = yield* db
+        .select({ seq: EventTable.seq })
+        .from(EventTable)
+        .where(eq(EventTable.aggregate_id, aggregateID))
+        .all()
+        .pipe(Effect.orDie)
+
+      const seqs = eventRows.map((r) => r.seq).sort((a, b) => a - b)
+      expect(seqs).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+
+      const seqRow = yield* db
+        .select({ seq: EventSequenceTable.seq })
+        .from(EventSequenceTable)
+        .where(eq(EventSequenceTable.aggregate_id, aggregateID))
+        .get()
+        .pipe(Effect.orDie)
+      expect(seqRow?.seq).toBe(9)
+    }),
+  )
+
   it.effect("replays durable aggregate events after a cursor and tails new events", () =>
     Effect.gen(function* () {
       const events = yield* EventV2.Service

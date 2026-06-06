@@ -1,7 +1,7 @@
 export * as EventV2 from "./event"
 
 import { Cause, Context, Effect, Layer, Option, PubSub, Schema, Stream } from "effect"
-import { and, asc, eq, gt } from "drizzle-orm"
+import { and, asc, eq, gt, sql } from "drizzle-orm"
 import { Database } from "./database/database"
 import { EventSequenceTable, EventTable } from "./event/sql"
 import { Location } from "./location"
@@ -307,12 +307,14 @@ export const layerWith = (options?: LayerOptions) =>
                           if (input && row?.ownerID && row.ownerID !== input.ownerID) {
                             return
                           }
-                          const seq = input?.seq ?? latest + 1
-                          if (input && seq !== latest + 1) {
+                          // Replay sequence validation: must run BEFORE commitGuards and
+                          // BEFORE the seq assignment, so an invalid replay dies without
+                          // running guard side effects and without consuming a seq number.
+                          if (input && input.seq !== latest + 1) {
                             yield* Effect.die(
                               new InvalidSyncEventError({
                                 type: event.type,
-                                message: `Sequence mismatch for aggregate ${aggregateID}: expected ${latest + 1}, got ${seq}`,
+                                message: `Sequence mismatch for aggregate ${aggregateID}: expected ${latest + 1}, got ${input.seq}`,
                               }),
                             )
                           }
@@ -332,22 +334,56 @@ export const layerWith = (options?: LayerOptions) =>
                           for (const guard of commitGuards) {
                             yield* guard(event)
                           }
+                          // Seq assignment branches on replay vs fresh publish:
+                          // - Replay (input.seq provided): the caller specifies the exact
+                          //   seq. There is no race because input.seq is a fixed value;
+                          //   the original upsert with a static value is correct here.
+                          // - Fresh publish (no input): the previous read-then-upsert
+                          //   pattern raced when concurrent subagent events targeted the
+                          //   same aggregate. The single-statement upsert below does
+                          //   `seq = seq + 1` server-side and returns the new value via
+                          //   RETURNING. SQLite serializes the upsert at the statement
+                          //   level, so concurrent writers always get distinct seq values.
+                          let seq: number
+                          if (input?.seq !== undefined) {
+                            seq = input.seq
+                            yield* db
+                              .insert(EventSequenceTable)
+                              .values([{ aggregate_id: aggregateID, seq, owner_id: input.ownerID }])
+                              .onConflictDoUpdate({
+                                target: EventSequenceTable.aggregate_id,
+                                set: {
+                                  seq,
+                                  ...(input.ownerID && row?.ownerID == null ? { owner_id: input.ownerID } : {}),
+                                },
+                              })
+                              .run()
+                              .pipe(Effect.orDie)
+                          } else {
+                            const upserted = yield* db
+                              .insert(EventSequenceTable)
+                              .values([{ aggregate_id: aggregateID, seq: 0 }])
+                              .onConflictDoUpdate({
+                                target: EventSequenceTable.aggregate_id,
+                                set: { seq: sql`${EventSequenceTable.seq} + 1` },
+                              })
+                              .returning({ seq: EventSequenceTable.seq })
+                              .get()
+                              .pipe(Effect.orDie)
+                            if (!upserted) {
+                              return yield* Effect.die(
+                                new InvalidSyncEventError({
+                                  type: event.type,
+                                  message: `Atomic seq upsert returned no row for aggregate ${aggregateID}`,
+                                }),
+                              )
+                            }
+                            seq = upserted.seq
+                          }
                           for (const projector of list) {
                             yield* projector({ ...event, seq } as Payload)
                           }
                           if (commit) yield* commit(seq)
-                          yield* db
-                            .insert(EventSequenceTable)
-                            .values([{ aggregate_id: aggregateID, seq, owner_id: input?.ownerID }])
-                            .onConflictDoUpdate({
-                              target: EventSequenceTable.aggregate_id,
-                              set: {
-                                seq,
-                                ...(input?.ownerID && row?.ownerID == null ? { owner_id: input.ownerID } : {}),
-                              },
-                            })
-                            .run()
-                            .pipe(Effect.orDie)
                           yield* db
                             .insert(EventTable)
                             .values([
